@@ -9,10 +9,12 @@ depends: []
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 
+#include "make_sync.hpp"
 #include "message.hpp"
 #include "ramfs.hpp"
 #include "thread.hpp"
@@ -89,6 +91,8 @@ class LC307
         frame_timeout_ms_(frame_timeout_ms),
         topic_(LibXR::Topic::CreateTopic<Sample>(topic_name)),
         uart_(std::addressof(uart)),
+        sync_read_(LibXR::MakeSync(uart_->Read)),
+        sync_write_(LibXR::MakeSync(uart_->Write, std::chrono::milliseconds{500})),
         cmd_file_(LibXR::RamFS::CreateCommand("lc307", CommandFunc, this))
   {
     ramfs.bin_.Add(cmd_file_);
@@ -217,23 +221,36 @@ class LC307
     return true;
   }
 
+  size_t RxSize() const
+  {
+    return uart_->Read.Port() != nullptr ? uart_->Read->Size() : 0U;
+  }
+
+  LibXR::ErrorCode ReadUart(LibXR::RawData data, uint32_t timeout_ms)
+  {
+    return timeout_ms == UINT32_MAX
+               ? sync_read_(data)
+               : sync_read_.WithTimeout(std::chrono::milliseconds{timeout_ms}, data);
+  }
+
   static void ThreadFunc(LC307* self)
   {
     uint8_t buffer[32] = {};
 
     while (true)
     {
-      LibXR::ReadOperation ready_op(self->sem_uart_, self->frame_timeout_ms_);
-      if (self->uart_->Read({nullptr, 0}, ready_op) != LibXR::ErrorCode::OK)
+      if (self->ReadUart(LibXR::RawData{nullptr, 0U}, self->frame_timeout_ms_) !=
+          LibXR::ErrorCode::OK)
       {
         continue;
       }
 
-      while (self->uart_->read_port_->Size() > 0)
+      while (const size_t avail = self->RxSize())
       {
-        const size_t size = std::min(self->uart_->read_port_->Size(), sizeof(buffer));
-        LibXR::ReadOperation read_now;
-        if (self->uart_->Read({buffer, size}, read_now) != LibXR::ErrorCode::OK)
+        const size_t size = std::min(avail, sizeof(buffer));
+        if (self->sync_read_.WithTimeout(std::chrono::milliseconds{0},
+                                         LibXR::RawData{buffer, size}) !=
+            LibXR::ErrorCode::OK)
         {
           break;
         }
@@ -248,24 +265,22 @@ class LC307
 
   bool WriteBytes(const uint8_t* data, size_t size)
   {
-    LibXR::WriteOperation op(sem_uart_, 500);
-    return uart_->Write({data, size}, op) == LibXR::ErrorCode::OK;
+    return sync_write_(LibXR::ConstRawData{data, size}) == LibXR::ErrorCode::OK;
   }
 
   bool ReadBytes(uint8_t* data, size_t size, uint32_t timeout_ms)
   {
-    LibXR::ReadOperation op(sem_uart_, timeout_ms);
-    return uart_->Read({data, size}, op) == LibXR::ErrorCode::OK;
+    return ReadUart(LibXR::RawData{data, size}, timeout_ms) == LibXR::ErrorCode::OK;
   }
 
   void DrainRx()
   {
     uint8_t scratch[32] = {};
-    while (uart_->read_port_->Size() > 0)
+    while (const size_t avail = RxSize())
     {
-      const size_t size = std::min(uart_->read_port_->Size(), sizeof(scratch));
-      LibXR::ReadOperation op;
-      if (uart_->Read({scratch, size}, op) != LibXR::ErrorCode::OK)
+      const size_t size = std::min(avail, sizeof(scratch));
+      if (sync_read_.WithTimeout(std::chrono::milliseconds{0},
+                                 LibXR::RawData{scratch, size}) != LibXR::ErrorCode::OK)
       {
         break;
       }
@@ -279,17 +294,17 @@ class LC307
 
     while ((LibXR::Topic::NowTimestamp() - start).ToMillisecond() < timeout_ms)
     {
-      LibXR::ReadOperation ready_op(sem_uart_, 20);
-      if (uart_->Read({nullptr, 0}, ready_op) != LibXR::ErrorCode::OK)
+      if (sync_read_.WithTimeout(std::chrono::milliseconds{20},
+                                 LibXR::RawData{nullptr, 0U}) != LibXR::ErrorCode::OK)
       {
         continue;
       }
 
-      while (uart_->read_port_->Size() > 0)
+      while (const size_t avail = RxSize())
       {
-        const size_t size = std::min(uart_->read_port_->Size(), sizeof(buffer));
-        LibXR::ReadOperation read_now;
-        if (uart_->Read({buffer, size}, read_now) != LibXR::ErrorCode::OK)
+        const size_t size = std::min(avail, sizeof(buffer));
+        if (sync_read_.WithTimeout(std::chrono::milliseconds{0},
+                                   LibXR::RawData{buffer, size}) != LibXR::ErrorCode::OK)
         {
           break;
         }
@@ -380,7 +395,8 @@ class LC307
 
   LibXR::Topic topic_;
   LibXR::UART* uart_;
-  LibXR::Semaphore sem_uart_;
+  LibXR::Sync<&LibXR::UART::Read> sync_read_;
+  LibXR::SyncTimed<&LibXR::UART::Write> sync_write_;
   LibXR::Thread thread_;
   LibXR::RamFS::File cmd_file_;
 };
