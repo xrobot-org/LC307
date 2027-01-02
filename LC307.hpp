@@ -78,17 +78,12 @@ class LC307
    *                         Timeout of each wait for UART data in the receive thread, in
    *                         ms.
    */
-  LC307(
-      LibXR::UART& uart,
-      LibXR::RamFS& ramfs,
-      const char* topic_name = "lc307_flow",
-      size_t task_stack_depth = 2048,
-      bool configure_on_boot = true,
-      uint32_t init_timeout_ms = 1500,
-      uint32_t frame_timeout_ms = 200)
+  LC307(LibXR::UART& uart, LibXR::RamFS& ramfs, const char* topic_name = "lc307_flow",
+        size_t task_stack_depth = 2048, bool configure_on_boot = true,
+        uint32_t init_timeout_ms = 1500, uint32_t frame_timeout_ms = 200)
       : configure_on_boot_(configure_on_boot),
         init_timeout_ms_(init_timeout_ms),
-        frame_timeout_ms_(frame_timeout_ms),
+        frame_timeout_ms_(std::max<uint32_t>(frame_timeout_ms, 1U)),
         topic_(LibXR::Topic::CreateTopic<Sample>(topic_name)),
         uart_(std::addressof(uart)),
         sync_read_(LibXR::MakeSync(uart_->Read)),
@@ -239,9 +234,14 @@ class LC307
 
     while (true)
     {
-      if (self->ReadUart(LibXR::RawData{nullptr, 0U}, self->frame_timeout_ms_) !=
-          LibXR::ErrorCode::OK)
+      const auto ec =
+          self->ReadUart(LibXR::RawData{nullptr, 0U}, self->frame_timeout_ms_);
+      if (ec != LibXR::ErrorCode::OK)
       {
+        if (ec != LibXR::ErrorCode::TIMEOUT)
+        {
+          LibXR::Thread::Sleep(1);
+        }
         continue;
       }
 
